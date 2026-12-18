@@ -360,6 +360,10 @@ export class MapController {
   #quietTimer: ReturnType<typeof setTimeout> | null = null
   /** the topic a relationship is being drawn from, while the user picks its other end */
   #pickingFrom: string | null = null
+  /** [my-shortcuts] after Space added a sub-topic, Enter goes back to this topic */
+  #returnTo: string | null = null
+  /** [my-shortcuts] the sub-topic last visited under each topic, so → goes back to it */
+  readonly #lastChild = new Map<string, string>()
   /** topics a cut is about to take out, kept until the library reports that it removed them */
   #cutPending: CutStash | null = null
   /** topics a cut took out of this sheet: pasted back here, they return as they were */
@@ -457,15 +461,43 @@ export class MapController {
       this.#markBoundary()
       if (this.#aiMarked.size > 0) drawAiMarks(mind.nodes, this.#aiMarked)
     }
+    // [my-shortcuts] key layout: Space = sub-topic, Enter/F2 = edit, Ctrl+↑/↓ = topic above/below,
+    // Ctrl+Shift+Enter = parent, Ctrl+K = relationship, Ctrl+Space = fold,
+    // ←/→ = parent/sub-topic, ↑/↓ = same level (across branches)
     mind.keypress = {
-      // Space edits, like F2: a summary or a relationship when one is selected, else the topic
-      ' ': () => {
+      ' ': (event: KeyboardEvent) => {
         if (!this.#editable) return
+        const current = mind.currentNode
+        if (event.ctrlKey || event.metaKey) {
+          if (current && current.nodeObj.children?.length) mind.expandNode(current)
+          return
+        }
         if (this.#selectedBoundary !== null) this.editBoundaryTitle()
         else if (mind.currentSummary) mind.editSummary(mind.currentSummary)
         else if (mind.currentArrow) mind.editArrowLabel(mind.currentArrow)
-        else void mind.beginEdit()
+        else if (current) {
+          this.#returnTo = current.nodeObj.id
+          void mind.addChild(current)
+        }
       },
+      Enter: (event: KeyboardEvent) => {
+        if (!this.#editable) return
+        const current = mind.currentNode
+        if (!current) return
+        if (event.ctrlKey || event.metaKey) void mind.insertParent(current)
+        else if (event.shiftKey) void mind.insertSibling('before', current)
+        else if (mind.currentSummary) mind.editSummary(mind.currentSummary)
+        else if (mind.currentArrow) mind.editArrowLabel(mind.currentArrow)
+        else void mind.beginEdit(current)
+      },
+      ArrowUp: (event: KeyboardEvent) => this.#arrowKey(event, 'up'),
+      ArrowDown: (event: KeyboardEvent) => this.#arrowKey(event, 'down'),
+      ArrowLeft: (event: KeyboardEvent) => this.#arrowKey(event, 'left'),
+      ArrowRight: (event: KeyboardEvent) => this.#arrowKey(event, 'right'),
+      k: (event: KeyboardEvent) => this.#relationKey(event),
+      K: (event: KeyboardEvent) => this.#relationKey(event),
+      // Ctrl+K with the Korean keyboard on
+      'ㅏ': (event: KeyboardEvent) => this.#relationKey(event),
     }
     // New topics get an id the file keeps, so reconciling has nothing to rename.
     mind.generateNewObj = () => ({
@@ -880,6 +912,16 @@ export class MapController {
     if (event.isComposing) return
     if (event.key === 'Escape') {
       editing.cancelled = true
+      this.#returnTo = null
+      return
+    }
+    // [my-shortcuts] Enter ends the title; a sub-topic added with Space hands the selection back
+    if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
+      const back = this.#returnTo
+      this.#returnTo = null
+      const parentId = (editing.node as unknown as { parent?: { id: string } }).parent?.id
+      // only for the sub-topic Space just added (its parent is the topic to go back to)
+      if (event.key === 'Enter' && back && parentId === back) setTimeout(() => this.#selectTopic(back), 0)
       return
     }
     const toggle = formatShortcut(event)
@@ -2308,6 +2350,75 @@ export class MapController {
     return { ...emptyMeta(), ...((node.metadata as Partial<MapNodeMeta> | undefined) ?? {}) }
   }
 
+  // ---- [my-shortcuts] arrow keys by level ----
+  #arrowKey(event: KeyboardEvent, dir: 'up' | 'down' | 'left' | 'right'): void {
+    const mind = this.mind
+    const current = mind.currentNode ?? mind.currentNodes?.[0]
+    // Alt+↑/↓ moves the topic, as before
+    if (event.altKey && (dir === 'up' || dir === 'down')) {
+      if (dir === 'up') void mind.moveUpNode()
+      else void mind.moveDownNode()
+      return
+    }
+    // Ctrl+↑/↓ adds a topic above/below
+    if (event.ctrlKey || event.metaKey) {
+      if (!this.#editable || !current || (dir !== 'up' && dir !== 'down')) return
+      if (!current.nodeObj.parent) return
+      void mind.insertSibling(dir === 'up' ? 'before' : 'after', current)
+      return
+    }
+    type Tree = { id: string; children?: Tree[]; expanded?: boolean; parent?: Tree }
+    if (!current) {
+      this.#selectTopic((mind.nodeData as unknown as Tree).id)
+      return
+    }
+    const node = current.nodeObj as unknown as Tree
+    if (dir === 'left') {
+      if (node.parent) {
+        this.#lastChild.set(node.parent.id, node.id)
+        this.#selectTopic(node.parent.id)
+      }
+      return
+    }
+    if (dir === 'right') {
+      const kids = node.children ?? []
+      if (kids.length === 0) return
+      if (node.expanded === false) mind.expandNode(current, true)
+      const last = this.#lastChild.get(node.id)
+      const target = kids.find((k) => k.id === last) ?? kids[0]
+      this.#selectTopic(target.id)
+      return
+    }
+    let depth = 0
+    for (let n = node.parent; n; n = n.parent) depth++
+    const level: Tree[] = []
+    const walk = (n: Tree, d: number): void => {
+      if (d === depth) {
+        level.push(n)
+        return
+      }
+      if (n.expanded === false) return
+      for (const c of n.children ?? []) walk(c, d + 1)
+    }
+    walk(mind.nodeData as unknown as Tree, 0)
+    const i = level.findIndex((n) => n.id === node.id)
+    const target = level[i + (dir === 'up' ? -1 : 1)]
+    if (!target) return
+    if (target.parent) this.#lastChild.set(target.parent.id, target.id)
+    this.#selectTopic(target.id)
+  }
+
+  #relationKey(event: KeyboardEvent): void {
+    if ((event.ctrlKey || event.metaKey) && this.#editable) this.pickRelationshipTarget()
+  }
+
+  #selectTopic(id: string): void {
+    const element = this.#element(id)
+    if (!element) return
+    this.mind.selectNode(element)
+    element.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }
+
   /** The element of a topic, or null when it is folded away. */
   #element(id: string): Topic | null {
     try {
@@ -2732,7 +2843,7 @@ export class MapController {
     }
     // The library switches the layout on Ctrl+arrow. A layout is written to the
     // file when it is picked, so it is picked on purpose (the toolbar), not by a key.
-    const layoutKey = ['ArrowLeft', 'ArrowRight', 'ArrowUp'].includes(event.key)
+    const layoutKey = ['ArrowLeft', 'ArrowRight'].includes(event.key)
     if (layoutKey && (event.ctrlKey || event.metaKey)) {
       event.stopImmediatePropagation()
       event.preventDefault()
